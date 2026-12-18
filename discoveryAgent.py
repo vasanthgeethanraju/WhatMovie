@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 import httpx
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 from uagents import Agent, Context, Protocol
 from uagents_core.contrib.protocols.chat import (
     ChatAcknowledgement,
@@ -28,7 +28,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 agent = Agent()
 chat_proto = Protocol(spec=chat_protocol_spec)
 
-LLM_TIMEOUT_SECONDS = 15
+LLM_TIMEOUT_SECONDS = 45
+LLM_MAX_RETRIES = 3
+LLM_RETRY_DELAYS = (3, 6)  # seconds, when ASI:One gives no retry_after_seconds
 TMDB_TIMEOUT_SECONDS = 10
 TMDB_BASE = "https://api.themoviedb.org/3"
 MAX_SEARCH_CALLS = 8  # excludes the one details call per shortlisted film
@@ -223,6 +225,65 @@ def normalize_profile(data):
     }
 
 
+# ---------- ASI:One ----------
+
+def find_retry_after(value):
+    """Return the first positive retry_after_seconds anywhere in decoded JSON, or None."""
+    if isinstance(value, dict):
+        seconds = value.get("retry_after_seconds")
+        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds > 0:
+            return seconds
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            seconds = find_retry_after(item)
+            if seconds is not None:
+                return seconds
+    return None
+
+
+def retry_delay(exc, attempt):
+    """Return the seconds to wait before retry number attempt: the server's hint, or 3 then 6."""
+    if isinstance(exc, APIStatusError):
+        try:
+            # exc.body can be just the "error" part, so read the whole response.
+            seconds = find_retry_after(exc.response.json())
+        except ValueError:
+            seconds = None
+        if seconds is not None:
+            return seconds
+    return LLM_RETRY_DELAYS[min(attempt, len(LLM_RETRY_DELAYS)) - 1]
+
+
+async def call_llm(ctx, messages):
+    """Return the ASI:One reply text, retrying when it is overloaded or unreachable."""
+    async with AsyncOpenAI(
+        base_url="https://api.asi1.ai/v1",
+        api_key=os.environ["ASI1_API_KEY"],
+        timeout=LLM_TIMEOUT_SECONDS,
+        max_retries=0,  # retried below, so that each retry is logged
+    ) as client:
+        attempt = 0
+        while True:
+            try:
+                response = await client.chat.completions.create(
+                    model="asi1", messages=messages, temperature=0
+                )
+                return response.choices[0].message.content
+            except (APIStatusError, APIConnectionError) as exc:  # the latter covers APITimeoutError
+                status = getattr(exc, "status_code", None)
+                if status not in (None, 429, 503) or attempt >= LLM_MAX_RETRIES:
+                    raise
+                attempt += 1
+                delay = retry_delay(exc, attempt)
+                problem = type(exc).__name__ + (f", HTTP {status}" if status else "")
+                ctx.logger.warning(
+                    f"ASI:One call failed ({problem}); "
+                    f"retry {attempt}/{LLM_MAX_RETRIES} in {delay:g}s"
+                )
+                await asyncio.sleep(delay)
+
+
 # ---------- Extraction ----------
 
 def fallback_profile(text):
@@ -244,25 +305,15 @@ def fallback_profile(text):
     return normalize_profile({"people": people, "constraints": {"services": services}})
 
 
-def extract_profile(ctx, text):
+async def extract_profile(ctx, text):
     """Return (profile, used_fallback)."""
     try:
-        client = OpenAI(
-            base_url="https://api.asi1.ai/v1",
-            api_key=os.environ["ASI1_API_KEY"],
-            timeout=LLM_TIMEOUT_SECONDS,
-            max_retries=0,
-        )
         ctx.logger.info("Calling ASI:One LLM")
-        response = client.chat.completions.create(
-            model="asi1",
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": text},
-            ],
-            temperature=0,
-        )
-        data = parse_json_object(response.choices[0].message.content)
+        content = await call_llm(ctx, [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": text},
+        ])
+        data = parse_json_object(content)
         if data is None or not isinstance(data.get("people"), list):
             raise ValueError("LLM reply was not the expected JSON")
         return normalize_profile(data), False
@@ -730,7 +781,7 @@ def human_reply(candidates, error, used_fallback, services):
 async def build_human_reply(ctx, text):
     if not text:
         return HELP_TEXT
-    profile, used_fallback = extract_profile(ctx, text)
+    profile, used_fallback = await extract_profile(ctx, text)
     services = profile["constraints"]["services"]
     ctx.logger.info(f"Got a profile with {len(profile['people'])} people")
     if not profile["people"] and not services:
