@@ -1,6 +1,7 @@
 # WhatMovie Negotiator ("WhatMovie?"): customer-facing hosted agent for Fetch.ai Agentverse.
 # Secrets needed: ASI1_API_KEY, TMDB_API_KEY (the v3 key, used only by the inline fallback).
 # Config: PROFILER_ADDRESS, DISCOVERY_ADDRESS (agent1q...). DIRECT_MODE="1" skips both agents.
+# Optional config: PAINTER_ADDRESS (agent1q...), which adds a movie night poster to the reply.
 # Machine calls send {"request_id", "text"} and get {"request_id", "picks", "message"} back,
 # plus an "error" string only when nothing could be recommended.
 import asyncio
@@ -37,6 +38,7 @@ def env_address(name):
 
 PROFILER_ADDRESS = env_address("PROFILER_ADDRESS")
 DISCOVERY_ADDRESS = env_address("DISCOVERY_ADDRESS")
+PAINTER_ADDRESS = env_address("PAINTER_ADDRESS")  # optional
 DIRECT_MODE = os.environ.get("DIRECT_MODE", "").strip() == "1"
 
 LLM_TIMEOUT_SECONDS = 45
@@ -51,6 +53,9 @@ MIN_CANDIDATES = 8
 MAX_CANDIDATES = 10  # films sent to the LLM for scoring
 MIN_MATCHES_PER_PERSON = 3
 PICKS = 5
+PAINTER_WAIT_SECONDS = 40
+PAINTER_QUEUE_KEY = "painter_queue"  # requests sent to Painter, oldest first
+PAINTER_QUEUE_SECONDS = 300  # how long a late poster is still recognised, and dropped
 
 # TMDB's own ids, used if the genre list cannot be fetched.
 DEFAULT_GENRE_IDS = {
@@ -975,8 +980,17 @@ async def send_text(ctx, address, text, end_session):
     return True
 
 
+async def deliver(ctx, entry, result):
+    """Send the one final reply for a request."""
+    text = result["message"]
+    if entry.get("machine"):
+        text = json.dumps({"request_id": entry["caller_request_id"], **result}, ensure_ascii=False)
+    if await send_text(ctx, entry["user"], text, end_session=True):
+        ctx.logger.info(f"Replied to {entry['user']}")
+
+
 async def answer(ctx, entry, profile=None, candidates=None):
-    """Send the one final reply for a request. Never raises."""
+    """Work out the final reply, then send it or ask Painter for a poster first. Never raises."""
     try:
         result = await recommend(
             ctx, entry["text"], profile, candidates, rough=entry.get("rough", False)
@@ -984,11 +998,10 @@ async def answer(ctx, entry, profile=None, candidates=None):
     except Exception as exc:
         ctx.logger.error(f"Answering failed ({type(exc).__name__}: {exc})")
         result = {"picks": [], "message": SORRY_TEXT, "error": "Internal error"}
-    text = result["message"]
-    if entry.get("machine"):
-        text = json.dumps({"request_id": entry["caller_request_id"], **result}, ensure_ascii=False)
-    if await send_text(ctx, entry["user"], text, end_session=True):
-        ctx.logger.info(f"Replied to {entry['user']}")
+    if PAINTER_ADDRESS and result["picks"]:
+        await request_poster(ctx, entry, result)
+    else:
+        await deliver(ctx, entry, result)
 
 
 # ---------- Request state ----------
@@ -1008,6 +1021,91 @@ def claim_request(ctx, request_id):
     open_ids = ctx.storage.get(OPEN_REQUESTS_KEY) or []
     ctx.storage.set(OPEN_REQUESTS_KEY, [item for item in open_ids if item != request_id])
     return entry
+
+
+def restore_session(ctx, entry):
+    """Reply in the user's original chat session rather than the current handler's one."""
+    try:
+        ctx._session = UUID(entry["session"])
+    except Exception as exc:
+        ctx.logger.warning(f"Could not restore the chat session ({type(exc).__name__})")
+
+
+# ---------- Painter (optional poster) ----------
+
+def painter_queue(ctx):
+    """Return the requests sent to Painter, oldest first, without long-expired ones."""
+    queue = ctx.storage.get(PAINTER_QUEUE_KEY) or []
+    return [item for item in queue if time.time() - item["sent_at"] < PAINTER_QUEUE_SECONDS]
+
+
+async def request_poster(ctx, entry, result):
+    """Save the finished answer and ask Painter for a poster of the top pick."""
+    request_id, now = str(uuid4()), time.time()
+    session = entry.get("session") or str(ctx.session)
+    entry = {**entry, "session": session, "stage": "painting", "result": result, "painter_at": now}
+    save_request(ctx, request_id, entry)
+    item = {"request_id": request_id, "session": session, "sent_at": now}
+    ctx.storage.set(PAINTER_QUEUE_KEY, painter_queue(ctx) + [item])
+
+    pick = result["picks"][0]
+    year = f" ({pick['year']})" if pick["year"] else ""
+    prompt = (
+        f"Movie night poster for {pick['title']}{year}: "
+        "a cozy couple on a couch with popcorn, cinematic, warm lights"
+    )
+    ctx.logger.info(f"Calling Painter for request {request_id}")
+    if not await send_text(ctx, PAINTER_ADDRESS, prompt, end_session=False):
+        queue = [item for item in painter_queue(ctx) if item["request_id"] != request_id]
+        ctx.storage.set(PAINTER_QUEUE_KEY, queue)
+        if claim_request(ctx, request_id):
+            await deliver(ctx, entry, result)
+
+
+def find_image_link(content):
+    """Return the image URL in a Painter reply, or None."""
+    text = "\n".join(item.text for item in content if isinstance(item, TextContent))
+    match = re.search(r"!\[[^\]]*\]\(\s*(https?://[^\s)]+)", text)
+    if match:
+        return match.group(1)
+    for item in content:
+        resources = getattr(item, "resource", None) or []
+        for resource in resources if isinstance(resources, list) else [resources]:
+            uri = str(getattr(resource, "uri", ""))
+            if re.match(r"https?://", uri):
+                return uri
+    match = re.search(r"https?://[^\s<>()\[\]\"'`]+", text)
+    return match.group().rstrip(".,;:!?*") if match else None
+
+
+async def handle_painter_reply(ctx, content):
+    """Add Painter's poster to the request it belongs to, and send the final answer.
+
+    Painter does not echo request_id, so replies go to the oldest request waiting in the
+    same chat session, or to the oldest overall if the session is unknown. Timed-out
+    requests stay queued for a while so a late poster is not added to someone else's answer.
+    """
+    link = find_image_link(content)
+    if not link:
+        ctx.logger.warning("Painter reply has no image link; still waiting")
+        return
+    queue = painter_queue(ctx)
+    if not queue:
+        ctx.logger.warning("Ignoring Painter reply: no request is waiting for it")
+        return
+    session = str(ctx.session)
+    item = next((item for item in queue if item["session"] == session), queue[0])
+    queue.remove(item)
+    ctx.storage.set(PAINTER_QUEUE_KEY, queue)
+    entry = claim_request(ctx, item["request_id"])
+    if not entry:
+        ctx.logger.warning("Ignoring late Painter reply: the picks were already sent")
+        return
+    ctx.logger.info(f"Got a poster for request {item['request_id']}")
+    result = entry["result"]
+    result["message"] += f"\n\nYour movie night poster (by Painter, from milk): {link}"
+    restore_session(ctx, entry)
+    await deliver(ctx, entry, result)
 
 
 # ---------- Flow ----------
@@ -1102,17 +1200,22 @@ async def handle_agent_reply(ctx, sender, text):
 async def rescue_stuck_requests(ctx: Context):
     for request_id in list(ctx.storage.get(OPEN_REQUESTS_KEY) or []):
         entry = ctx.storage.get(request_id)
-        if entry and time.time() - entry["created_at"] <= STUCK_AFTER_SECONDS:
+        painting = bool(entry) and entry["stage"] == "painting"
+        since, limit = (
+            ("painter_at", PAINTER_WAIT_SECONDS) if painting
+            else ("created_at", STUCK_AFTER_SECONDS)
+        )
+        if entry and time.time() - entry[since] < limit:
             continue
         entry = claim_request(ctx, request_id)
         if not entry:
             continue
+        restore_session(ctx, entry)
+        if painting:
+            ctx.logger.warning(f"No poster for request {request_id}; sending the picks without it")
+            await deliver(ctx, entry, entry["result"])
+            continue
         ctx.logger.warning(f"Request {request_id} stuck while {entry['stage']}; answering inline")
-        try:
-            # Reply in the user's original chat session rather than the timer's new one.
-            ctx._session = UUID(entry["session"])
-        except Exception as exc:
-            ctx.logger.warning(f"Could not restore the chat session ({type(exc).__name__})")
         await answer(ctx, entry, entry.get("profile"))
 
 
@@ -1127,6 +1230,11 @@ async def handle_message(ctx: Context, sender: str, msg: ChatMessage):
             acknowledged_msg_id=msg.msg_id,
         ),
     )
+
+    if PAINTER_ADDRESS and sender == PAINTER_ADDRESS:
+        ctx.logger.info("Received message from Painter")
+        await handle_painter_reply(ctx, msg.content)
+        return
 
     texts = [item.text for item in msg.content if isinstance(item, TextContent)]
     ctx.logger.info(f"Received message from {sender} with {len(texts)} text item(s)")
