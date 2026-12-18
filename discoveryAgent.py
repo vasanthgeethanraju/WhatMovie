@@ -33,7 +33,9 @@ TMDB_TIMEOUT_SECONDS = 10
 TMDB_BASE = "https://api.themoviedb.org/3"
 MAX_SEARCH_CALLS = 8  # excludes the one details call per shortlisted film
 MAX_PERSON_QUERIES = 4
-MIN_RESULTS_PER_PERSON = 5  # below this, a person's query is retried with looser filters
+MIN_RESULTS_PER_QUERY = 5  # below this, a query is retried with looser filters
+MIN_VOTES = 100
+MIN_VOTES_NON_ENGLISH = 10  # most non-English films have few TMDB votes
 SHORTLIST_SIZE = 20
 MIN_CANDIDATES = 8
 CACHE_SECONDS = 7 * 24 * 3600
@@ -405,26 +407,74 @@ def pick_people_to_search(people, limit):
     return names[:max(limit, 0)]
 
 
-async def discover(tmdb, **filters):
-    """Run one discover query, leaving out empty filters."""
-    filters = {key: value for key, value in filters.items() if value}
-    data = await tmdb.search(
-        "/discover/movie",
-        **{"sort_by": "popularity.desc", "vote_count.gte": 100, **filters},
-    )
-    return (data or {}).get("results") or []
+def is_specific(person):
+    """True if the person named an actor, director or non-English language."""
+    return bool(person["likes_people"]) or person["languages"] != ["en"]
+
+
+def split_genres(genres):
+    """Split genres into (romcom, others).
+
+    Romance plus Comedy means romcoms, which need an AND query. TMDB cannot mix AND
+    and OR in one filter, so any other genres go in a separate query.
+    """
+    if "Romance" in genres and "Comedy" in genres:
+        return True, [genre for genre in genres if genre not in ("Romance", "Comedy")]
+    return False, genres
+
+
+def wants_animation(people):
+    """True if anyone asked for animation, kids or family films."""
+    for person in people:
+        if {"Animation", "Family"} & set(person["likes_genres"]):
+            return True
+        words = f"{person['name']} {person['mood']}"
+        if re.search(r"\b(kid|child|famil|animat|anime|cartoon)", words, re.IGNORECASE):
+            return True
+    return False
+
+
+def make_query(label, languages, genres, cast=None):
+    """Describe one discover query. Only "genres" and the streaming filter may be loosened."""
+    non_english = any(code != "en" for code in languages)
+    fixed = {
+        "vote_count.gte": MIN_VOTES_NON_ENGLISH if non_english else MIN_VOTES,
+        "with_original_language": pipe(languages),
+        **(cast or {}),
+    }
+    return {
+        "label": label,
+        "fixed": fixed,
+        "genres": genres,
+        # Without an actor, director or language, dropping genres would match anything.
+        "can_drop_genres": bool(genres) and (non_english or bool(cast)),
+        "films": {},  # film id -> (loosening level, film)
+    }
+
+
+async def run_query(ctx, tmdb, query, level, genres, filters):
+    """Run one discover query and add its new films to query["films"]."""
+    params = {
+        "sort_by": "popularity.desc", **query["fixed"], "with_genres": genres, **filters,
+    }
+    params = {key: value for key, value in params.items() if value}
+    ctx.logger.info(f"Discover for {query['label']} (loosening level {level}): {params}")
+    data = await tmdb.search("/discover/movie", **params)
+    results = (data or {}).get("results") or []
+    for film in results:
+        query["films"].setdefault(film["id"], (level, film))
+    ctx.logger.info(f"Got {len(results)} results for {query['label']}")
 
 
 async def collect_films(ctx, tmdb, profile, genre_ids):
-    """Run the discover queries and return the shortlist, best first."""
+    """Run the discover queries. Return (shortlist, loosened ids, names not found)."""
     constraints = profile["constraints"]
     services, country = constraints["services"], constraints["country"]
-    people = [
-        person for person in profile["people"]
-        if person["likes_genres"] or person["likes_people"] or person["languages"] != ["en"]
-    ]
+    people = [person for person in profile["people"] if person["likes_genres"] or is_specific(person)]
+    # Specific tastes cannot be covered by the blended query, so they go first.
+    people.sort(key=lambda person: not is_specific(person))
     if len(people) > MAX_PERSON_QUERIES:
-        ctx.logger.info(f"Only the first {MAX_PERSON_QUERIES} people get their own query")
+        ctx.logger.info(f"Only {MAX_PERSON_QUERIES} people get their own query")
     queried = people[:MAX_PERSON_QUERIES]
 
     provider_ids = {}
@@ -435,12 +485,64 @@ async def collect_films(ctx, tmdb, profile, genre_ids):
         }
         ctx.logger.info(f"Matched services {services} to {list(provider_ids)}")
 
-    # Keep enough budget for one query per person plus the blended one.
-    names = pick_people_to_search(queried, tmdb.calls_left - len(queried) - 1)
+    def ids_for(genres):
+        return pipe(genre_ids[genre] for genre in genres if genre in genre_ids)
+
+    # Each person's genre filters: one normally, two for romcoms plus other genres.
+    genre_filters = []
+    for person in queried:
+        romcom, others = split_genres(person["likes_genres"])
+        filters = []
+        if romcom:
+            filters.append(f"{genre_ids['Romance']},{genre_ids['Comedy']}")
+        if others or not romcom:
+            filters.append(ids_for(others))
+        genre_filters.append(filters)
+
+    # The blended query has no actor or language of its own, so it only covers people
+    # who named none; otherwise it would fill the list with unrelated popular films.
+    flexible = [person for person in people if not is_specific(person)]
+    union = list(dict.fromkeys(
+        genre for person in flexible for genre in split_genres(person["likes_genres"])[1]
+    ))
+    already_asked = any(
+        not is_specific(person) and set(split_genres(person["likes_genres"])[1]) == set(union)
+        for person in queried
+    )
+    blended = None
+    if not people:
+        blended = make_query("everyone", [], "")
+    elif union and not already_asked:
+        blended = make_query("everyone", ["en"], ids_for(union))
+
+    # Keep enough budget for every query before looking up names.
+    planned = sum(len(filters) for filters in genre_filters) + (1 if blended else 0)
+    names = pick_people_to_search(queried, tmdb.calls_left - planned)
     found = await asyncio.gather(*(find_person(ctx, tmdb, name) for name in names))
     person_ids = {name: match for name, match in zip(names, found) if match}
 
-    runtime = {"with_runtime.lte": constraints["max_runtime_min"]}
+    queries, unresolved = [], []
+    for person, filters in zip(queried, genre_filters):
+        cast = {}
+        if person["likes_people"]:
+            liked = [person_ids[name] for name in person["likes_people"] if name in person_ids]
+            if not liked:
+                # Searching without the named person would return unrelated films.
+                ctx.logger.warning(f"Skipping {person['name']}: no match for {person['likes_people']}")
+                unresolved += person["likes_people"]
+                continue
+            # with_cast only covers actors; with_people also covers directors.
+            field = "with_cast" if all(match["is_actor"] for match in liked) else "with_people"
+            cast = {field: pipe(match["id"] for match in liked)}
+        queries += [
+            make_query(person["name"], person["languages"], genres, cast) for genres in filters
+        ]
+    if blended:
+        queries.append(blended)
+
+    base = {"with_runtime.lte": constraints["max_runtime_min"]}
+    if not wants_animation(profile["people"]):
+        base["without_genres"] = genre_ids.get("Animation")
     streaming = {}
     if provider_ids:
         streaming = {
@@ -449,64 +551,59 @@ async def collect_films(ctx, tmdb, profile, genre_ids):
             "with_watch_monetization_types": "flatrate",
         }
 
-    def ids_for(genres):
-        return pipe(genre_ids[genre] for genre in genres if genre in genre_ids)
+    ctx.logger.info(f"Calling TMDB discover with {len(queries)} queries")
+    await asyncio.gather(*(
+        run_query(ctx, tmdb, query, 0, query["genres"], {**base, **streaming})
+        for query in queries
+    ))
 
-    tastes = []
-    for person in queried:
-        taste = {"with_original_language": pipe(person["languages"])}
-        liked = [person_ids[name] for name in person["likes_people"] if name in person_ids]
-        if liked:
-            # with_cast only covers actors; with_people also covers directors.
-            field = "with_cast" if all(match["is_actor"] for match in liked) else "with_people"
-            taste[field] = pipe(match["id"] for match in liked)
-        tastes.append((taste, ids_for(person["likes_genres"]), bool(liked)))
+    def thin_queries():
+        return [query for query in queries if len(query["films"]) < MIN_RESULTS_PER_QUERY]
 
-    union = list(dict.fromkeys(genre for person in people for genre in person["likes_genres"]))
-    blended = {"with_genres": ids_for(union), **runtime}
+    # Loosen thin queries in order: first the streaming filter, then the genres.
+    # The actor, director and language filters are never dropped.
+    if streaming:
+        await asyncio.gather(*(
+            run_query(ctx, tmdb, query, 1, query["genres"], base)
+            for query in thin_queries()[:tmdb.calls_left]
+        ))
+    droppable = [query for query in thin_queries() if query["can_drop_genres"]]
+    await asyncio.gather(*(
+        run_query(ctx, tmdb, query, 2, "", base) for query in droppable[:tmdb.calls_left]
+    ))
 
-    ctx.logger.info(f"Calling TMDB discover with {len(tastes) + 1} queries")
-    *per_person, blended_results = await asyncio.gather(
-        *(
-            discover(tmdb, **taste, with_genres=genres, **runtime, **streaming)
-            for taste, genres, _ in tastes
-        ),
-        discover(tmdb, **blended, **streaming),
-    )
+    shortlist = build_shortlist(queries)
+    ctx.logger.info(f"Got {len(shortlist)} films on the shortlist")
+    loosened = {
+        film["id"] for film in shortlist
+        if all(query["films"].get(film["id"], (1,))[0] > 0 for query in queries)
+    }
+    return shortlist, loosened, unresolved
 
-    # Narrow tastes can match almost nothing, so spend leftover budget loosening them:
-    # drop the streaming filter, and the genres too when there is a favourite person.
-    async def loosen(index):
-        taste, genres, has_person = tastes[index]
-        ctx.logger.info(f"Few results for {queried[index]['name']}; retrying with looser filters")
-        per_person[index] += await discover(
-            tmdb, **taste, with_genres="" if has_person else genres, **runtime
-        )
 
-    thin = [
-        index for index, results in enumerate(per_person)
-        if len(results) < MIN_RESULTS_PER_PERSON and (streaming or tastes[index][2])
-    ]
-    await asyncio.gather(*(loosen(index) for index in thin[:tmdb.calls_left]))
+def build_shortlist(queries):
+    """Films found by several queries first, then each query's best films in turn.
 
-    queries = [*per_person, blended_results]
-    if streaming and tmdb.calls_left > 0:
-        if len({film["id"] for results in queries for film in results}) < MIN_CANDIDATES:
-            ctx.logger.info("Few results overall; retrying without the streaming filter")
-            blended_results += await discover(tmdb, **blended)
-
-    films, appearances = {}, {}
-    for results in queries:
-        for film_id, film in {film["id"]: film for film in results}.items():
-            films[film_id] = film
+    Taking turns stops one person's highly rated favourites crowding out another's.
+    """
+    appearances = {}
+    for query in queries:
+        for film_id in query["films"]:
             appearances[film_id] = appearances.get(film_id, 0) + 1
-    ctx.logger.info(f"Got {len(films)} unique films")
-    ranked = sorted(
-        films.values(),
-        key=lambda film: (appearances[film["id"]], film.get("vote_average") or 0),
-        reverse=True,
-    )
-    return ranked[:SHORTLIST_SIZE]
+
+    ranked = []
+    for query in queries:
+        # Films that met every filter come before those found by loosening.
+        entries = sorted(
+            query["films"].values(),
+            key=lambda entry: (entry[0], -(entry[1].get("vote_average") or 0)),
+        )
+        ranked += [(turn, film) for turn, (_, film) in enumerate(entries)]
+    ranked.sort(key=lambda item: (-appearances[item[1]["id"]], item[0]))
+    unique = {}
+    for _, film in ranked:
+        unique.setdefault(film["id"], film)
+    return list(unique.values())[:SHORTLIST_SIZE]
 
 
 def first_sentence(text):
@@ -539,17 +636,21 @@ def make_candidate(film, details, genre_names, country, services):
     }
 
 
-def filter_by_services(candidates, services):
-    """Keep films on the group's services, topping up to MIN_CANDIDATES with others."""
+def filter_by_services(candidates, services, loosened):
+    """Keep films on the group's services and those found by loosening a thin query.
+
+    Tops up to MIN_CANDIDATES with the best of the rest.
+    """
     if not services:
         return candidates
-    matched, others = [], []
+    matched, kept, others = [], [], []
     for candidate in candidates:
         if any(matches_any(services, name) for name in candidate["streaming"]):
             matched.append(candidate)
         else:
-            others.append({**candidate, "streaming": []})
-    return matched + others[:max(MIN_CANDIDATES - len(matched), 0)]
+            group = kept if candidate["id"] in loosened else others
+            group.append({**candidate, "streaming": []})
+    return matched + kept + others[:max(MIN_CANDIDATES - len(matched) - len(kept), 0)]
 
 
 async def find_candidates(ctx, profile):
@@ -564,7 +665,7 @@ async def find_candidates(ctx, profile):
         async with httpx.AsyncClient(timeout=TMDB_TIMEOUT_SECONDS) as client:
             tmdb = Tmdb(ctx, client, api_key)
             genre_ids = await load_genre_ids(ctx, tmdb)
-            films = await collect_films(ctx, tmdb, profile, genre_ids)
+            films, loosened, unresolved = await collect_films(ctx, tmdb, profile, genre_ids)
             ctx.logger.info(f"Calling TMDB for streaming details of {len(films)} films")
             # One call per film returns both the runtime and the watch providers.
             details = await asyncio.gather(*(
@@ -580,12 +681,14 @@ async def find_candidates(ctx, profile):
         make_candidate(film, detail, genre_names, country, services)
         for film, detail in zip(films, details)
     ]
-    candidates = filter_by_services(candidates, services)
+    candidates = filter_by_services(candidates, services, loosened)
     ctx.logger.info(f"Got {len(candidates)} candidates")
-    error = None
+    problems = []
+    if unresolved:
+        problems.append(f"Could not look up {', '.join(unresolved)}")
     if tmdb.failures:
-        error = f"{tmdb.failures} TMDB call(s) failed; results may be incomplete"
-    return candidates, error
+        problems.append(f"{tmdb.failures} TMDB call(s) failed; results may be incomplete")
+    return candidates, "; ".join(problems) or None
 
 
 # ---------- Replies ----------
@@ -605,7 +708,7 @@ def describe_candidate(number, candidate, services):
 def human_reply(candidates, error, used_fallback, services):
     if not candidates:
         if error:
-            return "I couldn't search for movies just now. Please try again in a moment."
+            return f"I couldn't find any films for that. {error}."
         return "I found no films matching that. Try adding more genres or services."
     blocks = ["\n".join(
         describe_candidate(number, candidate, services)
@@ -616,7 +719,7 @@ def human_reply(candidates, error, used_fallback, services):
             "Note: my language model was unavailable, so I only picked up genre and service names."
         )
     if error:
-        blocks.append("Note: some movie lookups failed, so streaming details may be incomplete.")
+        blocks.append(f"Note: {error}.")
     body = json.dumps(
         {"request_id": str(uuid4()), "candidates": candidates}, indent=2, ensure_ascii=False
     )
