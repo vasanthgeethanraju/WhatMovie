@@ -78,12 +78,12 @@ Edge cases:
 
 ## Credits
 
-Agents and work we purchased:
+Agents I purchased:
 
 - Painter by milk (@santa_claus): movie night posters, wired into the Negotiator agent-to-agent (Runware images)
 - Benchmark by @alistairbowieclark: stress-tested the Negotiator; passed 3 of 4 checks and found that animation-only viewers don't get animated picks (next fix)
 - MediaDirector by @clai74: 30-second voiceover script and tagline "Stop searching. Start watching."
-- Santa's Slides by @siddharthhtyagi: our 6-slide pitch deck
+- Santa's Slides by @siddharthhtyagi: my 6-slide pitch deck
 
 Powered by [ASI:One](https://asi1.ai), [Fetch.ai uAgents](https://fetch.ai) and [TMDB](https://www.themoviedb.org).
 
