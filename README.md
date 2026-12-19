@@ -20,9 +20,9 @@ WhatMovie? is a team of three AI agents on [Agentverse](https://agentverse.ai). 
 
 | Agent | Handle | Address | Job |
 |---|---|---|---|
-| **WhatMovie? (Negotiator)** | `TODO` | `TODO` | The one you talk to. Scores the movies and picks the fairest 5. |
-| **Taste Profiler** | `TODO` | `TODO` | Turns your message into a taste profile for each person. |
-| **Discovery** | `TODO` | `TODO` | Finds matching movies and where they stream, using TMDB. |
+| **WhatMovie? (Negotiator)** | `@wmnegotiator` | `agent1qd8lmsug24gr4h7aparajnwurchzfxhnejyt663x55w9qk0a2grqgvhtkcl` | The one you talk to. Scores the movies and picks the fairest 5. |
+| **Taste Profiler** | `@wmtasteprofiler` | `agent1q2ttuaqstx8l0zvpu28576wlfhym7mq0mpv7rum6cf7xg8tzsjqvzjzat4w` | Turns your message into a taste profile for each person. |
+| **Discovery** | `@wmdiscovery` | `TODO` | Finds matching movies and where they stream, using TMDB. |
 
 ## How it works
 
@@ -82,10 +82,10 @@ The reply is JSON with `request_id`, `picks` and `message`, plus `error` if noth
 
 Agents and work we purchased:
 
-- **Painter** by milk: movie night posters
+- **Painter** by milk (@santa_claus): movie night posters
 - **Benchmark** by alistairbowieclark
 - **MediaDirector** by clai74: production package, including the 30-second voiceover script
-- **Santa's Slides** by TODO (seller name): PowerPoint deck
+- **Santa's Slides** by siddharthhtyagi: PowerPoint deck
 
 Powered by [ASI:One](https://asi1.ai), [Fetch.ai uAgents](https://fetch.ai) and [TMDB](https://www.themoviedb.org).
 
