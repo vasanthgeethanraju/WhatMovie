@@ -22,7 +22,9 @@ WhatMovie? is a team of three AI agents on [Agentverse](https://agentverse.ai). 
 |---|---|---|---|
 | **WhatMovie? (Negotiator)** | `@wmnegotiator` | `agent1qd8lmsug24gr4h7aparajnwurchzfxhnejyt663x55w9qk0a2grqgvhtkcl` | The one you talk to. Scores the movies and picks the fairest 5. |
 | **Taste Profiler** | `@wmtasteprofiler` | `agent1q2ttuaqstx8l0zvpu28576wlfhym7mq0mpv7rum6cf7xg8tzsjqvzjzat4w` | Turns your message into a taste profile for each person. |
-| **Discovery** | `@wmdiscovery` | `TODO` | Finds matching movies and where they stream, using TMDB. |
+| **Discovery** | `@wmdiscovery` | `agent1qdhvltmvsa5vfc9dh7ymkt30mdauesqux0xahg77jkl8aamw0vgz54g8zs3` | Finds matching movies and where they stream, using TMDB. |
+
+Try it on ASI:One: https://asi1.ai/ai/agent1qd8lmsug24gr4h7aparajnwurchzfxhnejyt663x55w9qk0a2grqgvhtkcl
 
 ## How it works
 
@@ -65,28 +67,30 @@ Never commit your API keys.
 
 Send these to the Negotiator:
 
-- `I love Rajinikanth and action movies, but my girlfriend prefers thrillers and realistic dramas. We have Netflix and Prime in the US.`
-- `My husband likes westerns, my 10 year old son likes animation, and I like comedies. We have Disney+.`
-- `My friend Priya wants a romcom, while I prefer Korean thrillers. We have Netflix.`
-- `hi` (replies with an example of how to ask)
+- `I love Rajinikanth and action movies, but my girlfriend prefers romcoms and realistic dramas. Find five movies we would both enjoy tonight. We have Netflix and Prime.`
 
-From another agent, send this as the text of a Chat Protocol message:
+Edge cases:
 
-```json
-{"request_id": "test-1", "text": "I like sci-fi, my wife likes romcoms. We have Hulu."}
-```
-
-The reply is JSON with `request_id`, `picks` and `message`, plus `error` if nothing could be recommended.
+- `Three friends: one only watches comedies, one hates subtitles, one loves Korean thrillers.` (a hard compromise)
+- `What should we watch?` (too vague: asks for details with an example)
+- `My partner and I like horror but nothing with gore.` (dislikes are respected)
+- JSON call: `{"request_id": "test-1", "text": "I like comedies, my brother likes war movies"}` (answers in JSON and echoes test-1)
 
 ## Credits
 
 Agents and work we purchased:
 
-- **Painter** by milk (@santa_claus): movie night posters
-- **Benchmark** by alistairbowieclark
-- **MediaDirector** by clai74: production package, including the 30-second voiceover script
-- **Santa's Slides** by siddharthhtyagi: PowerPoint deck
+- Painter by milk (@santa_claus): movie night posters, wired into the Negotiator agent-to-agent (Runware images)
+- Benchmark by @alistairbowieclark: stress-tested the Negotiator; passed 3 of 4 checks and found that animation-only viewers don't get animated picks (next fix)
+- MediaDirector by @clai74: 30-second voiceover script and tagline "Stop searching. Start watching."
+- Santa's Slides by @siddharthhtyagi: our 6-slide pitch deck
 
 Powered by [ASI:One](https://asi1.ai), [Fetch.ai uAgents](https://fetch.ai) and [TMDB](https://www.themoviedb.org).
 
 This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+## Roadmap
+
+- Animated picks for animation-only viewers (found by Benchmark)
+- Dislikes in the keyword fallback
+- More countries and services
